@@ -1,21 +1,15 @@
 #define _GNU_SOURCE
 
+#include "autouseradd_common.h"
 #include <err.h>
 #include <getopt.h>
 #include <grp.h>
 #include <pwd.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
-
-const char* version = "1.2.0";
-
-const uid_t root_uid = 0;
-const gid_t root_gid = 0;
 
 const struct option long_options[] = {
   {"user",           required_argument, 0, 'u'},
@@ -29,28 +23,7 @@ const struct option long_options[] = {
   {0, 0, 0, 0}
 };
 
-void run(char* args[]) {
-  pid_t r;
-  if ((r = fork()) == 0) {
-    execv(args[0], args);
-    err(1, "exec");
-  } else if (r == -1)
-    err(1, "fork");
-  int wstatus;
-  if (waitpid(r, &wstatus, 0) == -1)
-    err(1, "waitpid");
-  if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != EXIT_SUCCESS)
-    errx(1, "%s failed", args[0]);
-}
-
-char* itoa(int id) {
-  char* s;
-  if (asprintf(&s, "%d", id) == -1)
-    err(1, "asprintf");
-  return s;
-}
-
-void usage(void) {
+static void usage(void) {
   printf("synopsis: autouseradd [-u NAME] [-g NAME] [COMMAND [ARGS]]\n"
     "\n"
     "autouseradd adds a user and group named after that user to the system,\n"
@@ -70,30 +43,52 @@ void usage(void) {
 }
 
 int main(int argc, char* argv[]) {
-  char* user = "auto";
-  char* group = NULL;
-  char* shell = "/bin/bash";
+  const char* user = "auto";
+  const char* group = NULL;
+  const char* shell = "/bin/bash";
   int envc = 0;
-  char* envs[argc];
+  char* envs[MAX_ENV_VARS];
   char* cwd = NULL;
   bool create_home = true;
+  error_code_t result = ERR_SUCCESS;
+
+  // Initialize environment array
+  memset(envs, 0, sizeof(envs));
 
   int c;
-  while ((c = getopt_long(argc, argv, "+u:g:s:C:e:hv", long_options, NULL)) != -1) {
+  while ((c = getopt_long(argc, argv, "+u:g:s:C:e:Mhv", long_options, NULL)) != -1) {
     switch (c) {
       case 'u':
+        if (!validate_username(optarg)) {
+          errx(ERR_INVALID_ARGS, "invalid username: %s", optarg);
+        }
         user = optarg;
         break;
       case 'g':
+        if (!validate_username(optarg)) {
+          errx(ERR_INVALID_ARGS, "invalid group name: %s", optarg);
+        }
         group = optarg;
         break;
       case 's':
+        if (!validate_shell_path(optarg)) {
+          errx(ERR_INVALID_ARGS, "invalid shell path: %s", optarg);
+        }
         shell = optarg;
         break;
       case 'C':
+        if (!optarg || strlen(optarg) == 0) {
+          errx(ERR_INVALID_ARGS, "invalid working directory");
+        }
         cwd = optarg;
         break;
       case 'e':
+        if (envc >= MAX_ENV_VARS) {
+          errx(ERR_INVALID_ARGS, "too many environment variables (max %d)", MAX_ENV_VARS);
+        }
+        if (!optarg || strlen(optarg) > MAX_ENV_VAR_LEN) {
+          errx(ERR_INVALID_ARGS, "invalid environment variable");
+        }
         envs[envc++] = optarg;
         break;
       case 'M':
@@ -101,65 +96,125 @@ int main(int argc, char* argv[]) {
         break;
       case 'h':
         usage();
-        exit(0);
+        exit(ERR_SUCCESS);
       case 'v':
-        printf("autouseradd %s\n", version);
-        exit(0);
+        printf("autouseradd %s\n", AUTOUSERADD_VERSION);
+        exit(ERR_SUCCESS);
       case '?':
-        exit(1);
+        exit(ERR_INVALID_ARGS);
       default:
-        errx(1, "option parsing failed");
-      }
+        errx(ERR_INVALID_ARGS, "option parsing failed");
+    }
   }
-  if (group == NULL)
+  
+  if (group == NULL) {
     group = user;
+  }
 
-  uid_t ruid, euid, suid, rgid, egid, sgid;
-  if (getresuid(&ruid, &euid, &suid) != 0)
-    err(1, "getresuid");
-  if (getresgid(&rgid, &egid, &sgid) != 0)
-    err(1, "getresgid");
-  if (ruid == root_uid || rgid == root_gid)
-    errx(1, "running as root is not permitted");
-  if (euid != root_uid)
-    errx(1, "setuid bit not set: %d", euid);
+  // Security checks
+  uid_t ruid, euid, suid;
+  gid_t rgid, egid, sgid;
+  
+  if (getresuid(&ruid, &euid, &suid) != 0) {
+    err(ERR_SYSTEM_ERROR, "getresuid");
+  }
+  if (getresgid(&rgid, &egid, &sgid) != 0) {
+    err(ERR_SYSTEM_ERROR, "getresgid");
+  }
+  
+  if (ruid == root_uid || rgid == root_gid) {
+    errx(ERR_PERMISSION_DENIED, "running as root is not permitted");
+  }
+  if (euid != root_uid) {
+    errx(ERR_PERMISSION_DENIED, "setuid bit not set: %d", euid);
+  }
 
-  char* ruids = itoa(ruid);
-  char* rgids = itoa(rgid);
-  if (getgrgid(rgid) == NULL)
-    run((char* []){"/usr/sbin/groupadd", "--gid", rgids, group, NULL});
-  else
+  // Convert UIDs/GIDs to strings with error checking
+  char* ruids = safe_itoa(ruid);
+  char* rgids = safe_itoa(rgid);
+  if (!ruids || !rgids) {
+    free(ruids);
+    free(rgids);
+    errx(ERR_MEMORY_ERROR, "failed to allocate memory for ID conversion");
+  }
+
+  // Create group if it doesn't exist
+  if (!group_exists(rgid)) {
+    char* groupadd_args[] = {(char*)"/usr/sbin/groupadd", (char*)"--gid", rgids, (char*)group, NULL};
+    result = run_command(groupadd_args);
+    if (result != ERR_SUCCESS) {
+      free(ruids);
+      free(rgids);
+      errx(result, "failed to create group %s", group);
+    }
+  } else {
     printf("groupadd: warning: the gid %d already exists.\n", rgid);
-  if (getpwuid(ruid) == NULL)
-    run((char* []){"/usr/sbin/useradd", "--no-user-group",
-    create_home ? "--create-home" : "--no-create-home",
-    "--uid", ruids, "--gid", rgids, "--shell", shell, user, NULL});
-  else
+  }
+  
+  // Create user if it doesn't exist
+  if (!user_exists(ruid)) {
+    char* useradd_args[] = {
+      (char*)"/usr/sbin/useradd", 
+      (char*)"--no-user-group",
+      (char*)(create_home ? "--create-home" : "--no-create-home"),
+      (char*)"--uid", ruids, 
+      (char*)"--gid", rgids, 
+      (char*)"--shell", (char*)shell, 
+      (char*)user, 
+      NULL
+    };
+    result = run_command(useradd_args);
+    if (result != ERR_SUCCESS) {
+      free(ruids);
+      free(rgids);
+      errx(result, "failed to create user %s", user);
+    }
+  } else {
     printf("useradd: warning: the uid %d already exists.\n", ruid);
+  }
+
   free(ruids);
   free(rgids);
 
+  // Verify user creation and set HOME
   struct passwd* pwent = getpwuid(ruid);
-  if (pwent == NULL)
-    err(1, "getpwuid");
-  if (pwent->pw_dir == NULL || strlen(pwent->pw_dir) == 0)
-    errx(1, "user created without home directory");
-  setenv("HOME", pwent->pw_dir, 1 /* overwrite */);
+  if (pwent == NULL) {
+    err(ERR_SYSTEM_ERROR, "getpwuid after user creation");
+  }
+  if (pwent->pw_dir == NULL || strlen(pwent->pw_dir) == 0) {
+    errx(ERR_SYSTEM_ERROR, "user created without home directory");
+  }
+  
+  if (setenv("HOME", pwent->pw_dir, 1) != 0) {
+    err(ERR_SYSTEM_ERROR, "failed to set HOME environment variable");
+  }
 
-  if (setresuid(ruid, ruid, ruid) == -1)
-    err(1, "setresuid");
-  if (setresgid(rgid, rgid, rgid) == -1)
-    err(1, "setresgid");
+  // Drop privileges
+  if (setresgid(rgid, rgid, rgid) == -1) {
+    err(ERR_SYSTEM_ERROR, "setresgid");
+  }
+  if (setresuid(ruid, ruid, ruid) == -1) {
+    err(ERR_SYSTEM_ERROR, "setresuid");
+  }
 
-  if (cwd != NULL && chdir(cwd) == -1)
-    err(1, "chdir");
+  // Change working directory if specified
+  if (cwd != NULL && chdir(cwd) == -1) {
+    err(ERR_SYSTEM_ERROR, "chdir to %s", cwd);
+  }
 
-  for (int i = 0; i < envc; i++)
-    putenv(envs[i]);
+  // Set environment variables
+  for (int i = 0; i < envc; i++) {
+    if (putenv(envs[i]) != 0) {
+      err(ERR_SYSTEM_ERROR, "failed to set environment variable: %s", envs[i]);
+    }
+  }
 
-  if (argc == optind)
+  // Execute the specified command or shell
+  if (argc == optind) {
     execl(shell, shell, (char*) NULL);
-  else
+  } else {
     execvp(argv[optind], &argv[optind]);
-  err(1, "exec");
+  }
+  
+  err(ERR_SYSTEM_ERROR, "exec failed");
 }
